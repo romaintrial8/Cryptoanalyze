@@ -119,7 +119,12 @@ async function getJson(url: string, timeout = 15000): Promise<unknown> {
     const key = getPrefs().cgKey;
     const headers: Record<string, string> = {};
     if (key && url.startsWith(API)) headers['x-cg-demo-api-key'] = key;
-    const r = await fetch(url, { signal: ctl.signal, cache: 'no-store', headers });
+    // course contre un minuteur indépendant : sur iPhone, une requête interrompue par la mise en veille de l'app
+    // peut ne jamais se terminer, même après abort()
+    const r = await Promise.race([
+      fetch(url, { signal: ctl.signal, cache: 'no-store', headers }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(Object.assign(new Error('délai dépassé'), { name: 'AbortError' })), timeout + 2000)),
+    ]);
     if (r.status === 429) throw new Error('limite d’appels CoinGecko atteinte, réessayez dans une minute');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return await r.json();
@@ -134,11 +139,25 @@ async function getJson(url: string, timeout = 15000): Promise<unknown> {
 interface RobotFile { updatedAt: string; coins: { id: string; symbol: string; name: string; rank: number; usd: number; ch24: number | null; ch7d: number | null; spark?: number[]; image?: string }[] }
 
 let lastFetch = 0;
+let loadingSince = 0;
 export async function refreshPrices(opts: { force?: boolean } = {}): Promise<void> {
-  if (state.loading) return;
+  // une mise à jour « en cours » depuis plus de 45 s est considérée comme bloquée : on en relance une
+  if (state.loading && Date.now() - loadingSince < 45e3) return;
   if (!opts.force && Date.now() - lastFetch < 60e3) return;
   lastFetch = Date.now();
+  loadingSince = Date.now();
   set({ loading: true });
+  try {
+    await doRefresh();
+  } catch (e) {
+    set({ error: 'mise à jour impossible : ' + (e as Error).message });
+  } finally {
+    if (state.loading) set({ loading: false });
+  }
+  void loadHistories();
+}
+
+async function doRefresh(): Promise<void> {
   const quotes = { ...state.quotes };
   let catalog = state.catalog, robotAt = state.robotAt, source: PriceState['source'] = '';
   const errors: string[] = [];
@@ -175,8 +194,9 @@ export async function refreshPrices(opts: { force?: boolean } = {}): Promise<voi
     errors.push('CoinGecko : ' + (e as Error).message);
   }
   const ok = source !== '';
-  set({ quotes, catalog, robotAt, source: ok ? source : state.source, loading: false, updatedAt: ok ? new Date().toISOString() : state.updatedAt, error: ok ? '' : errors.join(' · ') || 'réseau indisponible' }, ok);
-  void loadHistories();
+  // heure affichée = âge réel des cours : celle du fichier du robot si CoinGecko n'a pas répondu en direct
+  const at = source === 'live' ? new Date().toISOString() : source === 'robot' ? robotAt || new Date().toISOString() : state.updatedAt;
+  set({ quotes, catalog, robotAt, source: ok ? source : state.source, loading: false, updatedAt: at, error: ok ? '' : errors.join(' · ') || 'réseau indisponible' }, ok);
 }
 
 // ------------------------------------------------------------------ historiques quotidiens
@@ -196,6 +216,7 @@ export function historyOf(symbol: string, d: AppData = getData()): History | und
 }
 
 let histRunning = false;
+let histSince = 0;
 const histQueue: string[] = [];
 /** Charge (au plus une fois par 12 h) l'historique des cryptos utiles ; `first` passe devant (écran de détail). */
 export async function loadHistories(first?: string): Promise<void> {
@@ -209,8 +230,9 @@ export async function loadHistories(first?: string): Promise<void> {
     if (h && Date.now() - h.at < HIST_TTL) continue;
     if (!histQueue.includes(id)) { if (s === first) histQueue.unshift(id); else histQueue.push(id); }
   }
-  if (histRunning || !histQueue.length) return;
+  if ((histRunning && Date.now() - histSince < 120e3) || !histQueue.length) return;
   histRunning = true;
+  histSince = Date.now();
   set({ histLoading: histQueue.length, histError: '' });
   try {
     while (histQueue.length) {
@@ -240,6 +262,7 @@ export async function loadHistories(first?: string): Promise<void> {
 // API publique CoinGecko : 1 jour → un point toutes les 5 min ; 7 jours → un point par heure. Gardés en mémoire seulement.
 const intra = new Map<string, { at: number; pts: [string, number][] }>();
 const intraLoading = new Set<string>();
+const intraSince = new Map<string, number>();
 let intraVersion = 0;
 const intraListeners = new Set<() => void>();
 export function useIntradayVersion(): number {
@@ -260,7 +283,8 @@ export async function loadIntraday(symbol: string, days: 1 | 7, force = false): 
   if (!id || isUsdStable(symbol)) return;
   const k = id + '|' + days;
   const cur = intra.get(k);
-  if (intraLoading.has(k) || (!force && cur && Date.now() - cur.at < (days === 1 ? 60e3 : 600e3))) return;
+  if ((intraLoading.has(k) && Date.now() - (intraSince.get(k) || 0) < 45e3) || (!force && cur && Date.now() - cur.at < (days === 1 ? 60e3 : 600e3))) return;
+  intraSince.set(k, Date.now());
   intraLoading.add(k);
   intraVersion++; intraListeners.forEach((l) => l());
   try {
@@ -279,7 +303,12 @@ export async function loadIntraday(symbol: string, days: 1 | 7, force = false): 
 export function startAutoRefresh(): void {
   setTimeout(() => void refreshPrices({ force: true }), 300);
   setInterval(() => { if (document.visibilityState === 'visible') void refreshPrices(); }, 5 * 60e3);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - lastFetch > 5 * 60e3) void refreshPrices(); });
+  // retour dans l'app (iPhone : l'app installée reste en mémoire des jours) : cours rafraîchis s'ils ont plus de 2 min
+  const onBack = () => { if (document.visibilityState === 'visible' && Date.now() - lastFetch > 2 * 60e3) void refreshPrices({ force: true }); };
+  document.addEventListener('visibilitychange', onBack);
+  window.addEventListener('pageshow', onBack);
+  window.addEventListener('focus', onBack);
+  window.addEventListener('online', () => void refreshPrices({ force: true }));
   // nouvelles cryptos importées : leurs cours sont chargés sans attendre
   let known = neededSymbols().join(',');
   subscribeData(() => {
